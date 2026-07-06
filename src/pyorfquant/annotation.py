@@ -16,12 +16,17 @@ Coordinate contract: 1-based closed intervals throughout.
 
 from __future__ import annotations
 
+import logging
+import time
+
 import numpy as np
 import pandas as pd
 
 from .intervals import cds_tx_coords
 from .models import Annotation
 from .sequence import Genome, translate
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CIRC_SEQS = frozenset(
     {
@@ -145,7 +150,11 @@ def load_annotation(
     Annotation
     """
     circ = circular if circular is not None else DEFAULT_CIRC_SEQS
+    t0 = time.perf_counter()
+    logger.info("load_annotation: parsing GTF %s", gtf_path)
     feats = read_gtf(gtf_path)
+    logger.info("load_annotation: parsed %d GTF feature rows in %.1fs",
+                len(feats), time.perf_counter() - t0)
 
     exons = feats[feats["type"] == "exon"].copy()
     # Fold stop_codon features into the CDS (TxDb / makeTxDbFromGFF convention:
@@ -210,6 +219,10 @@ def load_annotation(
     genetic_codes = {sn: _genetic_code_for(sn) for sn in exons["seqname"].unique()}
 
     genome.close()
+    logger.info("load_annotation: %d transcripts (%d coding) across %d seqnames "
+                "in %.1fs (stop_in_gtf=%s)",
+                exons["transcript_id"].nunique(), len(cds_tx),
+                exons["seqname"].nunique(), time.perf_counter() - t0, stop_in_gtf)
     return Annotation(
         exons=exons[["seqname", "start", "end", "strand", "transcript_id"]].reset_index(drop=True),
         cds=cds,

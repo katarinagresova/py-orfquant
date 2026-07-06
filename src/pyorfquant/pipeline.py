@@ -15,6 +15,12 @@ Two entry points:
 
 from __future__ import annotations
 
+import logging
+import multiprocessing as mp
+import os
+import time
+from concurrent.futures import ProcessPoolExecutor
+
 import numpy as np
 import pandas as pd
 
@@ -27,6 +33,67 @@ from .psites import GenomeCoverage, PsiteTracks, psites_from_bam
 from .quantify import quantify_orfs
 from .select import reduce_gene_regions, select_txs
 from .sequence import Genome
+
+logger = logging.getLogger(__name__)
+
+
+def _log_region_progress(i, total, n_signal, n_orfs, t_start):
+    """Emit a one-line region-loop progress update with rate + ETA."""
+    elapsed = time.perf_counter() - t_start
+    rate = i / elapsed if elapsed > 0 else 0.0
+    eta = (total - i) / rate if rate > 0 else float("nan")
+    logger.info(
+        "run_orfquant:   %d/%d regions (%.0f%%) | %d with signal | %d ORFs | "
+        "%.0f reg/s | ETA %.0fs",
+        i, total, 100.0 * i / total, n_signal, n_orfs, rate, eta,
+    )
+
+
+# Per-region work is independent across gene regions, so it parallelises cleanly
+# (ORFquant's ``n_cores``; OPEN_ISSUES B8). Workers are forked, inheriting the
+# large read-only context (annotation, coverage indexes, P-site tracks) via
+# copy-on-write; only the small per-region result is pickled back. Each worker
+# opens its OWN genome handle — a forked pysam FASTA file descriptor is unsafe to
+# share. ``ProcessPoolExecutor.map`` preserves region order, so the assembled ORF
+# set is identical to the serial path.
+_WORKER_CTX: dict = {}
+
+
+def _resolve_jobs(n_jobs: int | None) -> int:
+    if n_jobs is None or n_jobs <= 0:
+        return os.cpu_count() or 1
+    return int(n_jobs)
+
+
+def _worker_init() -> None:
+    """Open a per-worker genome handle (runs once in each forked worker)."""
+    ann = _WORKER_CTX["annotation"]
+    _WORKER_CTX["genome"] = Genome(ann.fasta_path, circular=set(ann.circular))
+
+
+def _process_region(reg):
+    """Full per-region pipeline: gate -> select_txs -> detect -> collapse.
+
+    Returns ``(selected, region_orfs_or_None, blocks_or_None)`` where ``selected``
+    is whether the region passed the gate and had selectable transcripts (for the
+    ``n_signal`` counter). Reads shared state from :data:`_WORKER_CTX`.
+    """
+    c = _WORKER_CTX
+    cov_all = c["cov_all"]
+    seqname, r_start, r_end, strand = reg
+    if cov_all.interval_count(seqname, r_start, r_end, strand) <= c["min_region_psites"]:
+        return (False, None, None)
+    selected = select_txs(c["annotation"], reg, c["tracks"], uniq_signal=c["uniq_signal"])
+    if not selected:
+        return (False, None, None)
+    region_orfs, region_blocks = _detect_region(
+        c["annotation"], selected, c["genome"], cov_all, c["cov_uniq"], c["cov_umm"],
+        c["strand_by_tx"], c["seq_by_tx"], c["code_by_seq"],
+        c["start_codons"], c["pval_cutoff"], c["cutoff_fr_ave"], c["uniq_signal"],
+    )
+    if region_orfs.empty:
+        return (True, None, None)
+    return (True, _collapse_compatible(region_orfs, region_blocks), region_blocks)
 
 
 def detect_and_classify(
@@ -109,6 +176,7 @@ def run_orfquant(
     uniq_signal: bool = False,
     min_region_psites: int = 4,
     region: str | None = None,
+    n_jobs: int = 1,
 ) -> ORFquantResult:
     """End-to-end ORF detection from a genomic Ribo-seq BAM.
 
@@ -138,6 +206,11 @@ def run_orfquant(
         (ORFquant's ``>4`` gate).
     region : str | None
         Optional ``"chrom:start-end"`` to restrict the BAM scan.
+    n_jobs : int
+        Worker processes for the region loop (the dominant cost). ``1`` = serial
+        (default); ``<=0`` = all CPUs. Regions are independent and results are
+        assembled in region order, so the output is identical regardless of
+        ``n_jobs``.
 
     Returns
     -------
@@ -148,51 +221,98 @@ def run_orfquant(
     if tracks is None:
         if bam_path is None or offsets is None:
             raise ValueError("provide either `tracks`, or `bam_path` and `offsets`")
+        t_ps = time.perf_counter()
+        logger.info("run_orfquant: computing P-site tracks from %s%s",
+                    bam_path, f" (region {region})" if region else "")
         tracks = psites_from_bam(bam_path, annotation, offsets, region=region)
+        logger.info("run_orfquant: P-site tracks ready in %.1fs "
+                    "(%d all / %d unique positions)",
+                    time.perf_counter() - t_ps, len(tracks.all), len(tracks.unique))
 
     cov_all = GenomeCoverage(tracks.all)
     cov_uniq = GenomeCoverage(tracks.unique)
     cov_umm = GenomeCoverage(tracks.unique_mm)
 
-    close_genome = False
-    if genome is None:
-        if annotation.fasta_path is None:
-            raise ValueError("no genome: pass `genome` or set annotation.fasta_path")
-        genome = Genome(annotation.fasta_path, circular=set(annotation.circular))
-        close_genome = True
+    if genome is None and annotation.fasta_path is None:
+        raise ValueError("no genome: pass `genome` or set annotation.fasta_path")
 
     code_by_seq = annotation.genetic_codes
     strand_by_tx = annotation.exons.groupby("transcript_id")["strand"].first()
     seq_by_tx = annotation.exons.groupby("transcript_id")["seqname"].first()
 
+    regions = reduce_gene_regions(annotation)
+    n_regions = len(regions)
+    log_every = max(1, n_regions // 100)
+
+    n_jobs = _resolve_jobs(n_jobs)
+    if n_jobs > 1 and annotation.fasta_path is None:
+        logger.warning("run_orfquant: no annotation.fasta_path; forcing serial")
+        n_jobs = 1
+
+    # Read-only context for the per-region worker. Serial uses it in-process;
+    # parallel workers inherit it by fork (copy-on-write) and each open their own
+    # genome handle (see _worker_init).
+    _WORKER_CTX.clear()
+    _WORKER_CTX.update(
+        annotation=annotation, tracks=tracks,
+        cov_all=cov_all, cov_uniq=cov_uniq, cov_umm=cov_umm,
+        strand_by_tx=strand_by_tx, seq_by_tx=seq_by_tx, code_by_seq=code_by_seq,
+        start_codons=start_codons, pval_cutoff=pval_cutoff,
+        cutoff_fr_ave=cutoff_fr_ave, uniq_signal=uniq_signal,
+        min_region_psites=min_region_psites,
+    )
+
+    logger.info("run_orfquant: scanning %d gene regions for translated ORFs "
+                "(%d worker%s)", n_regions, n_jobs, "" if n_jobs == 1 else "s")
+    t_loop = time.perf_counter()
+    n_signal = 0
     frames: list[pd.DataFrame] = []
     genomic: dict[str, pd.DataFrame] = {}
-    try:
-        for reg in reduce_gene_regions(annotation):
-            seqname, r_start, r_end, strand = reg
-            if cov_all.interval_count(seqname, r_start, r_end, strand) <= min_region_psites:
-                continue
-            selected = select_txs(annotation, reg, tracks, uniq_signal=uniq_signal)
-            if not selected:
-                continue
-            region_orfs, region_blocks = _detect_region(
-                annotation, selected, genome, cov_all, cov_uniq, cov_umm,
-                strand_by_tx, seq_by_tx, code_by_seq,
-                start_codons, pval_cutoff, cutoff_fr_ave, uniq_signal,
-            )
-            if region_orfs.empty:
-                continue
-            region_orfs = _collapse_compatible(region_orfs, region_blocks)
+
+    def _consume(i, res):
+        nonlocal n_signal
+        sel, region_orfs, region_blocks = res
+        if sel:
+            n_signal += 1
+        if region_orfs is not None:
             frames.append(region_orfs)
             for oid in region_orfs["orf_id"]:
                 genomic[oid] = region_blocks[oid]
+        if i % log_every == 0 or i == n_regions:
+            _log_region_progress(i, n_regions, n_signal, len(genomic), t_loop)
+
+    try:
+        if n_jobs == 1:
+            close_genome = genome is None
+            _WORKER_CTX["genome"] = genome or Genome(
+                annotation.fasta_path, circular=set(annotation.circular))
+            try:
+                for i, reg in enumerate(regions, 1):
+                    _consume(i, _process_region(reg))
+            finally:
+                if close_genome:
+                    _WORKER_CTX["genome"].close()
+        else:
+            chunksize = max(1, n_regions // (n_jobs * 20))
+            with ProcessPoolExecutor(
+                max_workers=n_jobs, mp_context=mp.get_context("fork"),
+                initializer=_worker_init,
+            ) as ex:
+                for i, res in enumerate(
+                    ex.map(_process_region, regions, chunksize=chunksize), 1
+                ):
+                    _consume(i, res)
     finally:
-        if close_genome:
-            genome.close()
+        _WORKER_CTX.clear()
+
+    logger.info("run_orfquant: region scan done in %.1fs — %d/%d regions had "
+                "translation signal, %d ORFs detected",
+                time.perf_counter() - t_loop, n_signal, n_regions, len(genomic))
 
     if not frames:
         return ORFquantResult(orfs=_empty_result_frame(), genomic={})
     orfs = pd.concat(frames, ignore_index=True)
+    logger.info("run_orfquant: classifying and quantifying %d ORFs", len(orfs))
     orfs = classify_orfs(orfs, annotation)
     orfs = _attach_gene_info(orfs, annotation)
     orfs = quantify_orfs(orfs)

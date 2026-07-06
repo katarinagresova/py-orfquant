@@ -18,6 +18,8 @@ Public API
 
 from __future__ import annotations
 
+import logging as _logging
+
 from .annotation import load_annotation
 from .classify import classify_orf_tx, classify_orfs
 from .detect import detect_translated_orfs_in_tx
@@ -40,6 +42,10 @@ from .psites import PsiteTracks, psites_from_bam, read_offsets
 from .quantify import deconvolve_overlapping, quantify_orfs
 from .select import reduce_gene_regions, select_txs
 from .sequence import Genome, genetic_code, revcomp, translate
+
+# Library best practice: attach a NullHandler so importing the package never
+# emits log output on its own; the CLI (or the caller) configures handlers.
+_logging.getLogger("pyorfquant").addHandler(_logging.NullHandler())
 
 __version__ = "0.1.0"
 

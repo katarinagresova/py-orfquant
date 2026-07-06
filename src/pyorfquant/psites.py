@@ -20,12 +20,16 @@ as ``read_length``/``cutoff`` (A7); uniq_mm assignment bug (A8) avoided.
 
 from __future__ import annotations
 
+import logging
 import re
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 _CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
 
@@ -257,6 +261,10 @@ def psites_from_bam(
     jun_all: dict[tuple[str, int, int, str], int] = defaultdict(int)
     jun_uniq: dict[tuple[str, int, int, str], int] = defaultdict(int)
 
+    t0 = time.perf_counter()
+    n_reads = 0
+    logger.info("psites_from_bam: scanning reads from %s%s", bam_path,
+                f" (region {region})" if region else "")
     with pysam.AlignmentFile(bam_path, "rb") as sf:
         bam_seqs = set(sf.references)
         if region is not None:
@@ -265,6 +273,10 @@ def psites_from_bam(
             scan = [s for s in known_seqs if s in bam_seqs]
             fetch_iter = _multi_fetch(sf, scan)
         for read in fetch_iter:
+            n_reads += 1
+            if n_reads % 5_000_000 == 0:
+                logger.info("psites_from_bam:   %.1fM reads scanned (%.0fs)",
+                            n_reads / 1e6, time.perf_counter() - t0)
             if read.is_secondary or read.is_supplementary or read.is_unmapped:
                 continue
             if read.is_duplicate:
@@ -322,6 +334,10 @@ def psites_from_bam(
     junctions = None
     if count_junctions:
         junctions = _match_junctions(annotation, jun_all, jun_uniq)
+
+    logger.info("psites_from_bam: %d reads -> %d all / %d unique / %d unique+mm "
+                "P-site positions in %.1fs", n_reads, len(all_c), len(uniq_c),
+                len(uniqmm_c), time.perf_counter() - t0)
 
     return PsiteTracks(
         all=_tracks_to_frame(all_c),
