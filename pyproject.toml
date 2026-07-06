@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "py-orfquant"
+version = "0.1.0"
+description = "Splice-aware ORF/uORF detection and translatome quantification from Ribo-seq data (Python reimplementation of the ORFquant R package)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "GPL-3.0-or-later" }
+authors = [
+    { name = "Katarina Gresova", email = "katarina.gresova@mdc-berlin.de" },
+]
+keywords = [
+    "ribo-seq", "ribosome-profiling", "bioinformatics", "ORF", "uORF",
+    "translatome", "periodicity", "ORFquant",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pandas>=2.1",
+    "pysam>=0.22",       # BAM reading, FASTA indexing
+    "polars>=1.0",       # fast columnar interval tables (optional-fast paths)
+    "statsmodels>=0.14", # BH FDR, GLM for codon models
+]
+
+[project.optional-dependencies]
+viz = [
+    "matplotlib>=3.8",
+    "seaborn>=0.13",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "pyarrow>=16.0",     # parquet reference fixtures
+    "jupyter>=1.0",
+]
+
+[project.scripts]
+py-orfquant = "pyorfquant.cli:main"
+
+[project.urls]
+"Original R package" = "https://github.com/ohlerlab/ORFquant"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pyorfquant"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "groundtruth: compares against ORFquant R reference fixtures (needs fixtures)",
+    "slow: slow tests",
+]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "NPY", "RUF"]
+ignore = ["E741"]  # ambiguous names (l, I) appear in ported numeric code
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]  # inline GTF/FASTA fixture strings are legitimately long
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["pyorfquant"]
+ignore_missing_imports = true

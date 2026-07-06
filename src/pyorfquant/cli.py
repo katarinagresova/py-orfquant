@@ -1,0 +1,66 @@
+"""Command-line entry point.
+
+Mirrors ORFquant's ``run_ORFquant``: given a GTF, genome FASTA, genomic Ribo-seq
+BAM and a read-length -> P-site offset table, detect and quantify translated
+ORFs and write a results table (+ optional GTF / protein FASTA / BED12).
+
+    py-orfquant --gtf a.gtf --fasta genome.fa --bam ribo.bam \\
+                --offsets rl_cutoff.tsv --out orfs.tsv \\
+                --gtf-out orfs.gtf --fasta-out orfs.faa --bed-out orfs.bed
+"""
+
+from __future__ import annotations
+
+import argparse
+
+from .annotation import load_annotation
+from .io import (
+    write_bed12,
+    write_detected_gtf,
+    write_protein_fasta,
+    write_results_table,
+)
+from .pipeline import run_orfquant
+from .psites import read_offsets
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="py-orfquant",
+        description="Splice-aware ORF/uORF detection (Python port of ORFquant).",
+    )
+    parser.add_argument("--gtf", required=True, help="annotation GTF")
+    parser.add_argument("--fasta", required=True, help="indexed genome FASTA")
+    parser.add_argument("--bam", required=True, help="genomic Ribo-seq BAM (indexed)")
+    parser.add_argument("--offsets", required=True,
+                        help="read_length/cutoff/compartment offset table (TSV)")
+    parser.add_argument("--out", required=True, help="results table (.tsv/.parquet)")
+    parser.add_argument("--gtf-out", help="write detected ORFs as GTF")
+    parser.add_argument("--fasta-out", help="write ORF proteins as FASTA")
+    parser.add_argument("--bed-out", help="write detected ORFs as BED12")
+    parser.add_argument("--region", help="restrict to 'chrom' or 'chrom:start-end'")
+    parser.add_argument("--pval", type=float, default=0.05,
+                        help="periodicity p-value cutoff (default 0.05)")
+    parser.add_argument("--unique-reads", action="store_true",
+                        help="gate on unique-read periodicity")
+    args = parser.parse_args(argv)
+
+    annotation = load_annotation(args.gtf, args.fasta)
+    offsets = read_offsets(args.offsets)
+    result = run_orfquant(
+        annotation, bam_path=args.bam, offsets=offsets,
+        pval_cutoff=args.pval, uniq_signal=args.unique_reads, region=args.region,
+    )
+    write_results_table(result, args.out)
+    if args.gtf_out:
+        write_detected_gtf(result, args.gtf_out)
+    if args.fasta_out:
+        write_protein_fasta(result, args.fasta_out)
+    if args.bed_out:
+        write_bed12(result, args.bed_out)
+    print(f"py-orfquant: {len(result.orfs)} ORFs -> {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Large / generated data
+tests/data/reference/*.fa
+tests/data/reference/*.fa.fai
+tests/data/*.bam
+tests/data/*.bam.bai
+scratch*/
+*.RData
+*.rda_tmp

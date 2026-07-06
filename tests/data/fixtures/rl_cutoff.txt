@@ -1,0 +1,7 @@
+read_length	cutoff	compartment
+26	12	nucl
+27	12	nucl
+28	10	nucl
+29	12	nucl
+30	13	nucl
+31	12	nucl
