@@ -29,13 +29,20 @@ from __future__ import annotations
 from itertools import pairwise
 
 import numpy as np
-import pandas as pd
 
 from .psites import GenomeCoverage
 
 
 def _annotation_order(annotation) -> dict[str, int]:
-    """Transcript -> first-appearance index in the annotation (GTF order)."""
+    """Transcript -> first-appearance index in the annotation (GTF order).
+
+    Prefers the precomputed ``annotation.tx_order`` (built once in
+    ``load_annotation``); falls back to scanning ``exons`` for hand-built
+    annotations without the index.
+    """
+    order = getattr(annotation, "tx_order", None)
+    if order:
+        return order
     tx = annotation.exons["transcript_id"]
     return {t: i for i, t in enumerate(dict.fromkeys(tx.tolist()))}
 
@@ -65,21 +72,54 @@ def reduce_gene_regions(annotation) -> list[tuple[str, int, int, str]]:
     return regions
 
 
-def _exon_bins(exons: pd.DataFrame) -> list[tuple[int, int, frozenset[str]]]:
+def _region_exons(annotation, region):
+    """Exons overlapping ``region`` as ``(starts, ends, txs)`` numpy arrays.
+
+    Slices the precomputed per-``(seqname, strand)`` start-sorted arrays: only
+    exons with ``start <= r_end`` (a prefix, bounded by ``searchsorted``) can
+    overlap, then the exact ``end >= r_start`` predicate is applied — identical
+    to the old full-table ``(end >= r_start) & (start <= r_end)`` mask, but over
+    the chromosome slice rather than all ~3M rows. Falls back to a scan for
+    hand-built annotations without the index.
+    """
+    seqname, r_start, r_end, strand = region
+    idx = getattr(annotation, "exons_by_seq_strand", None)
+    if idx is not None:
+        arrays = idx.get((seqname, strand))
+        if arrays is None:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty, np.empty(0, dtype=object)
+        starts, ends, txs = arrays
+        hi = int(np.searchsorted(starts, r_end, side="right"))
+        s, e, t = starts[:hi], ends[:hi], txs[:hi]
+        mask = e >= r_start
+        return s[mask], e[mask], t[mask]
+    ex = annotation.exons
+    reg_ex = ex[
+        (ex["seqname"] == seqname)
+        & (ex["strand"] == strand)
+        & (ex["end"] >= r_start)
+        & (ex["start"] <= r_end)
+    ]
+    return (
+        reg_ex["start"].to_numpy(),
+        reg_ex["end"].to_numpy(),
+        reg_ex["transcript_id"].to_numpy(),
+    )
+
+
+def _exon_bins(
+    starts: np.ndarray, ends: np.ndarray, txs: np.ndarray
+) -> list[tuple[int, int, frozenset[str]]]:
     """Disjoint exonic parts of a set of exons with transcript membership.
 
     Equivalent to ``disjointExons`` over the region: partition the covered
     genomic space at every exon boundary; each part records the transcripts
     whose exons contain it. Parts with no transcript are dropped.
     """
-    if exons.empty:
+    if len(starts) == 0:
         return []
-    bounds = sorted(
-        set(exons["start"].tolist()) | set((exons["end"] + 1).tolist())
-    )
-    starts = exons["start"].to_numpy()
-    ends = exons["end"].to_numpy()
-    txs = exons["transcript_id"].to_numpy()
+    bounds = sorted(set(starts.tolist()) | set((ends + 1).tolist()))
     bins: list[tuple[int, int, frozenset[str]]] = []
     for lo, hi in pairwise(bounds):
         b_start, b_end = lo, hi - 1
@@ -91,15 +131,29 @@ def _exon_bins(exons: pd.DataFrame) -> list[tuple[int, int, frozenset[str]]]:
     return bins
 
 
-def _junction_members(annotation, region) -> dict[tuple[int, int], frozenset[str]]:
-    """Transcript membership of each annotated intron overlapping the region."""
-    seqname, r_start, r_end, strand = region
-    ex = annotation.exons
-    ex = ex[(ex["seqname"] == seqname) & (ex["strand"] == strand)]
+def _junction_members(
+    annotation, region, region_txs
+) -> dict[tuple[int, int], frozenset[str]]:
+    """Transcript membership of each annotated intron overlapping the region.
+
+    Only the region's transcripts (``region_txs``) can contribute a
+    region-overlapping intron — every exon of a region transcript lies within
+    the region span — so iterating them (via ``exon_blocks_by_tx``) instead of
+    every transcript on the chromosome yields the identical membership.
+    """
+    _seqname, r_start, r_end, _strand = region
+    blocks_by_tx = getattr(annotation, "exon_blocks_by_tx", None)
     members: dict[tuple[int, int], set[str]] = {}
-    for tx, g in ex.groupby("transcript_id", sort=False):
-        s = np.sort(g["start"].to_numpy())
-        e = np.sort(g["end"].to_numpy())
+    for tx in region_txs:
+        blocks = blocks_by_tx.get(tx) if blocks_by_tx is not None else None
+        if blocks is not None:
+            arr = np.array(blocks, dtype=np.int64)
+            s = np.sort(arr[:, 0])
+            e = np.sort(arr[:, 1])
+        else:
+            g = annotation.exons[annotation.exons["transcript_id"] == tx]
+            s = np.sort(g["start"].to_numpy())
+            e = np.sort(g["end"].to_numpy())
         for i in range(len(s) - 1):
             istart, iend = e[i] + 1, s[i + 1] - 1
             if iend < istart or iend < r_start or istart > r_end:
@@ -114,23 +168,18 @@ def _build_features(annotation, region, tracks, uniq_signal: bool):
     Returns a list of ``(start, end, txs, reads)`` sorted by ``start``, where
     ``reads`` is the P-site count used for selection (all or unique).
     """
-    seqname, r_start, r_end, strand = region
-    ex = annotation.exons
-    reg_ex = ex[
-        (ex["seqname"] == seqname)
-        & (ex["strand"] == strand)
-        & (ex["end"] >= r_start)
-        & (ex["start"] <= r_end)
-    ]
+    seqname, _r_start, _r_end, strand = region
+    starts, ends, txs = _region_exons(annotation, region)
     cov = GenomeCoverage(tracks.unique if uniq_signal else tracks.all)
 
     feats: list[tuple[int, int, frozenset[str], float]] = []
-    for b_start, b_end, members in _exon_bins(reg_ex):
+    for b_start, b_end, members in _exon_bins(starts, ends, txs):
         reads = cov.interval_sum(seqname, b_start, b_end, strand)
         feats.append((b_start, b_end, members, reads))
 
     # junctions: reads from the matched junction table
-    jmembers = _junction_members(annotation, region)
+    region_txs = list(dict.fromkeys(txs.tolist()))
+    jmembers = _junction_members(annotation, region, region_txs)
     if tracks.junctions is not None and not tracks.junctions.empty:
         jt = tracks.junctions
         jt = jt[(jt["seqname"] == seqname) & (jt["strand"] == strand)]

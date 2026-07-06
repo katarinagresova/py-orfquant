@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import logging as _logging
 
+# Import first (redundant alias marks it a deliberate re-export, not dead code):
+# pins BLAS thread pools before the numpy import chain below initialises them.
+from . import _threadpin as _threadpin
 from .annotation import load_annotation
 from .classify import classify_orf_tx, classify_orfs
 from .detect import detect_translated_orfs_in_tx

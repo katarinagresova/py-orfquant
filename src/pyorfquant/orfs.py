@@ -99,6 +99,10 @@ def find_orfs(
         rows,
         columns=["orf_id", "transcript_id", "start", "end", "frame", "start_codon"],
     )
+    if get_all_starts:
+        # rows are appended frame-major and start-ascending within each frame,
+        # i.e. already in (frame, start) order — skip the redundant sort/copy.
+        return df
     return df.sort_values(["frame", "start"]).reset_index(drop=True)
 
 

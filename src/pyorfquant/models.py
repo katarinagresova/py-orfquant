@@ -70,6 +70,21 @@ class Annotation:
         Whether the annotated CDS includes the stop codon (see OPEN_ISSUES A2).
     fasta_path : str | None
         Path to the indexed genome FASTA.
+
+    Precomputed indices (built once in ``load_annotation``) that let the hot
+    region/transcript loops avoid full-``exons``-table scans:
+
+    exon_blocks_by_tx : dict[str, list[tuple[int, int]]]
+        transcript_id -> exon ``(start, end)`` blocks in transcript (5'->3')
+        order (ascending genomic on ``+``, descending on ``-``).
+    strand_by_tx, seqname_by_tx : dict[str, str]
+        transcript_id -> strand / seqname.
+    tx_order : dict[str, int]
+        transcript_id -> first-appearance index in the GTF (``exons`` row order),
+        used for ORFquant's TxDb-ordered representative tie-break.
+    exons_by_seq_strand : dict[tuple[str, str], tuple]
+        ``(seqname, strand)`` -> ``(starts, ends, transcript_ids)`` numpy arrays
+        sorted by ``start`` (for per-region exon slicing).
     """
 
     exons: pd.DataFrame
@@ -81,6 +96,11 @@ class Annotation:
     circular: frozenset[str] = field(default_factory=frozenset)
     stop_in_gtf: bool = True
     fasta_path: str | None = None
+    exon_blocks_by_tx: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    strand_by_tx: dict[str, str] = field(default_factory=dict)
+    seqname_by_tx: dict[str, str] = field(default_factory=dict)
+    tx_order: dict[str, int] = field(default_factory=dict)
+    exons_by_seq_strand: dict = field(default_factory=dict)
 
     def transcript_ids(self) -> list[str]:
         return list(self.exons["transcript_id"].unique())

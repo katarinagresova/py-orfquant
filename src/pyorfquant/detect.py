@@ -17,6 +17,8 @@ Coverage vectors are transcript-space, 1-based; ORF ranges are stop-exclusive.
 
 from __future__ import annotations
 
+from itertools import groupby
+
 import numpy as np
 import pandas as pd
 
@@ -69,9 +71,14 @@ def select_start(
     """
     if candidates.empty:
         return candidates
-    orfs = candidates.sort_values(["end", "start"]).reset_index(drop=True)
-    kept_rows = []
-    for r in orfs.itertuples(index=False):
+    # Work in plain tuples to avoid per-row pandas churn (a DataFrame per
+    # transcript otherwise). Sort by (end, start) so grouping by end yields
+    # start-ascending members, matching the old groupby("end") + sort_values.
+    recs = sorted(
+        candidates.itertuples(index=False), key=lambda r: (r.end, r.start)
+    )
+    kept = []
+    for r in recs:
         x = orf_coverage(cov, r.start, r.end)
         if (x > 0).sum() <= 2:
             continue
@@ -82,23 +89,24 @@ def select_start(
         pct_fr = round(fs[1] * 100, 4)
         if cutoff is not None and pct_fr < cutoff:
             continue
+        # NB: initial filter compares the *percent* ave against cutoff_ave, while
+        # the per-stop pick below compares the *fraction* — faithful R quirk.
         if cutoff_ave is not None and ave_pct_fr < cutoff_ave:
             continue
-        kept_rows.append(r._asdict())
-    if not kept_rows:
-        return orfs.iloc[0:0]
+        kept.append(r)
+    if not kept:
+        return candidates.iloc[0:0]
 
-    kept = pd.DataFrame(kept_rows)
     selected = []
-    for _end, grp in kept.groupby("end"):
-        grp = grp.sort_values("start").reset_index(drop=True)
+    for _end, grp_iter in groupby(kept, key=lambda r: r.end):
+        grp = list(grp_iter)  # start-ascending within this stop
         if len(grp) == 1:
-            selected.append(grp.iloc[0])
+            selected.append(grp[0])
             continue
-        starts = grp["start"].to_numpy()
+        starts = [g.start for g in grp]
         chosen = len(grp) - 1  # default: most downstream start
         for cnt in range(len(grp)):
-            psit = orf_coverage(cov, grp.at[cnt, "start"], grp.at[cnt, "end"])
+            psit = orf_coverage(cov, grp[cnt].start, grp[cnt].end)
             if cnt < len(grp) - 1:
                 psit = psit[: starts[cnt + 1] - starts[cnt]]
             fs = _frame_stats(psit)
@@ -107,8 +115,10 @@ def select_start(
             if fs[0] >= cutoff_ave:
                 chosen = cnt
                 break
-        selected.append(grp.iloc[chosen])
-    return pd.DataFrame(selected).reset_index(drop=True)
+        selected.append(grp[chosen])
+    return pd.DataFrame(
+        [tuple(r) for r in selected], columns=candidates.columns
+    ).reset_index(drop=True)
 
 
 def _orf_pval(psit: np.ndarray, cutoff: float = CUTOFF_FR_AVE) -> tuple[float, float]:
@@ -122,7 +132,8 @@ def _orf_pval(psit: np.ndarray, cutoff: float = CUTOFF_FR_AVE) -> tuple[float, f
     infr = round(float(psit[0::3].sum() / psit.sum()), 4)
     if infr <= cutoff:
         return float("nan"), float("nan")
-    fstat, _ = take_fvals_spect(psit, k=TAPERS, nw=TIME_BW)
+    # spec (adaptive PSD) is unused by detection -> skip its per-ORF loop.
+    fstat, _ = take_fvals_spect(psit, k=TAPERS, nw=TIME_BW, want_spec=False)
     return fval_to_pvalue(fstat, k=TAPERS), fstat
 
 
@@ -176,13 +187,22 @@ def detect_translated_orfs_in_tx(
     rows = []
     for c in orfs.itertuples(index=False):
         psit = orf_coverage(cov, c.start, c.end)
-        psit_u = orf_coverage(cov_u, c.start, c.end)
+        # Compute the *gating* F-test first and drop early; only survivors need
+        # the second (reported-but-not-gating) F-test. In the common all-reads
+        # path this skips the unique F-test for every ORF that fails p<0.05.
+        if uniq_signal:
+            psit_u = orf_coverage(cov_u, c.start, c.end)
+            pval_uniq, _ = _orf_pval(psit_u, cutoff=cutoff_fr_ave)
+            if np.isnan(pval_uniq) or pval_uniq >= pval_cutoff:
+                continue
+            pval, fstat = _orf_pval(psit, cutoff=cutoff_fr_ave)
+        else:
+            pval, fstat = _orf_pval(psit, cutoff=cutoff_fr_ave)
+            if np.isnan(pval) or pval >= pval_cutoff:
+                continue
+            psit_u = orf_coverage(cov_u, c.start, c.end)
+            pval_uniq, _ = _orf_pval(psit_u, cutoff=cutoff_fr_ave)
         psit_umm = orf_coverage(cov_umm, c.start, c.end)
-        pval, fstat = _orf_pval(psit, cutoff=cutoff_fr_ave)
-        pval_uniq, _ = _orf_pval(psit_u, cutoff=cutoff_fr_ave)
-        gate = pval_uniq if uniq_signal else pval
-        if np.isnan(gate) or gate >= pval_cutoff:
-            continue
         total = psit.sum()
         rows.append(
             {

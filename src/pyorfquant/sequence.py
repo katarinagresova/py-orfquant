@@ -20,6 +20,8 @@ chromosome).
 
 from __future__ import annotations
 
+from functools import cache
+
 _COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 
 
@@ -50,12 +52,16 @@ _STANDARD = {
 }
 
 
+@cache
 def genetic_code(table_id: str = "1") -> dict[str, str]:
     """Return an NCBI genetic-code table as a codon->aa dict.
 
     Supports ORFquant's per-chromosome selections: ``"1"`` standard,
     ``"2"`` vertebrate mitochondrial, ``"3"`` yeast mitochondrial,
     ``"5"`` invertebrate mitochondrial.
+
+    Memoised: the returned dict is shared across callers (``translate`` /
+    ``find_orfs`` call this per codon-scan) and must be treated as read-only.
     """
     code = dict(_STANDARD)
     tid = str(table_id)

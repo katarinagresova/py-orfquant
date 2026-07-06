@@ -237,8 +237,9 @@ def run_orfquant(
         raise ValueError("no genome: pass `genome` or set annotation.fasta_path")
 
     code_by_seq = annotation.genetic_codes
-    strand_by_tx = annotation.exons.groupby("transcript_id")["strand"].first()
-    seq_by_tx = annotation.exons.groupby("transcript_id")["seqname"].first()
+    # Precomputed in load_annotation (avoids a full-table groupby over ~3M rows).
+    strand_by_tx = annotation.strand_by_tx
+    seq_by_tx = annotation.seqname_by_tx
 
     regions = reduce_gene_regions(annotation)
     n_regions = len(regions)
@@ -394,12 +395,9 @@ def _collapse_compatible(
 
 
 def _genetic_code_by_tx(annotation: Annotation) -> dict[str, str]:
-    seqname_by_tx = (
-        annotation.exons.groupby("transcript_id")["seqname"].first().to_dict()
-    )
     return {
         tx: annotation.genetic_codes.get(sn, "1")
-        for tx, sn in seqname_by_tx.items()
+        for tx, sn in annotation.seqname_by_tx.items()
     }
 
 

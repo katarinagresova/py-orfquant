@@ -17,6 +17,7 @@ ORFquant specifics reproduced:
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import numpy as np
 from scipy.signal.windows import dpss
@@ -32,19 +33,55 @@ def _default_nfft(n: int) -> int:
     return 2 * (2 ** math.ceil(math.log2(n)))
 
 
+@lru_cache(maxsize=8192)
+def _dpss_bundle(taper_n: int, nw: int, k: int):
+    """Cached DPSS tapers + derived DC-gain terms for one coverage length.
+
+    DPSS is a tridiagonal eigenproblem; ORF coverage lengths recur heavily, so
+    memoising by ``(taper_n, nw, k)`` turns a per-ORF eigensolve into a dict hit.
+    Returns ``(tapers, ratios, h, hsq)`` where ``h`` is the per-taper DC gain and
+    ``hsq = sum(h**2)``. The arrays are shared read-only — callers must not
+    mutate them (``take_fvals_spect`` never does).
+    """
+    tapers, ratios = dpss(taper_n, nw, Kmax=k, sym=True, return_ratios=True)
+    h = tapers.sum(axis=1)  # H_k = DC gain of each taper
+    hsq = float(np.sum(h * h))
+    return tapers, ratios, h, hsq
+
+
+@lru_cache(maxsize=8192)
+def _line_twiddle(npts: int, nfft: int) -> np.ndarray:
+    """Single-bin DFT twiddle vector for the Fourier bin nearest frequency 1/3.
+
+    ``rfft(v, n=nfft)[ci]`` for a length-``npts`` vector ``v`` equals
+    ``v @ exp(-2πi·ci·arange(npts)/nfft)`` (zero-padding adds no terms), so we
+    evaluate only that one bin instead of a length-``nfft`` FFT of which every
+    other output is discarded.
+    """
+    ci = min(max(round(nfft / 3.0), 1), nfft // 2)  # bin nearest 1/3, DC excluded
+    return np.exp(-2j * np.pi * ci * np.arange(npts) / nfft)
+
+
 def take_fvals_spect(
-    x: np.ndarray, k: int = K_TAPERS, nw: int = NW_BANDWIDTH
+    x: np.ndarray,
+    k: int = K_TAPERS,
+    nw: int = NW_BANDWIDTH,
+    want_spec: bool = True,
 ) -> tuple[float, float]:
     """Return ``(Fstat, spec)`` at the Fourier bin nearest frequency 1/3.
 
     Mirrors ORFquant's ``take_Fvals_spect``: pad to 50 if ``len(x) < 25``, build
     ``k`` symmetric DPSS tapers (time-bandwidth ``nw``), Slepian-centre, and
     evaluate Thomson's harmonic F-test.
+
+    ``want_spec=False`` skips the adaptive-spectrum iteration (returning ``nan``
+    for ``spec``); the detection path discards ``spec``, so this removes a
+    per-ORF loop from the hot path.
     """
     x = np.asarray(x, dtype=float)
     n = len(x)
     taper_n = 50 if n < 25 else n
-    tapers, ratios = dpss(taper_n, nw, Kmax=k, sym=True, return_ratios=True)
+    tapers, ratios, h, hsq = _dpss_bundle(taper_n, nw, k)
     if n < 25:
         remain = 50 - n
         half = remain // 2
@@ -52,24 +89,19 @@ def take_fvals_spect(
     npts = len(x)
     nfft = _default_nfft(npts)
 
-    h = tapers.sum(axis=1)  # H_k = DC gain of each taper
-    hsq = np.sum(h * h)
-
     # Slepian centring: subtract the taper-weighted mean (freq-0 amplitude).
     sk0 = tapers @ x
     x = x - np.sum(h * sk0) / hsq
 
-    yk = np.fft.rfft(tapers * x, n=nfft, axis=1)  # (k, nfft/2+1)
-
-    ci = min(max(round(nfft / 3.0), 1), nfft // 2)  # bin nearest 1/3, DC excluded
-    ykf = yk[:, ci]
+    # Single-bin DFT at the line frequency (bin nearest 1/3), not a full FFT.
+    ykf = (tapers * x) @ _line_twiddle(npts, nfft)  # (k,)
 
     cf = np.sum(h * ykf) / hsq  # complex line amplitude mu(f)
     num = (k - 1) * (np.abs(cf) ** 2) * hsq
     den = np.sum(np.abs(ykf - cf * h) ** 2)
     fstat = float(num / den) if den > 0 else 0.0
 
-    spec = _adaptive_spectrum(ykf, ratios, x)
+    spec = _adaptive_spectrum(ykf, ratios, x) if want_spec else float("nan")
     return fstat, float(spec)
 
 

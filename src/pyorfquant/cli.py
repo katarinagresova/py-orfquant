@@ -41,6 +41,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fasta-out", help="write ORF proteins as FASTA")
     parser.add_argument("--bed-out", help="write detected ORFs as BED12")
     parser.add_argument("--region", help="restrict to 'chrom' or 'chrom:start-end'")
+    parser.add_argument("--cache-dir",
+                        help="directory to cache the parsed annotation "
+                             "(reused across samples with the same GTF/FASTA)")
     parser.add_argument("--pval", type=float, default=0.05,
                         help="periodicity p-value cutoff (default 0.05)")
     parser.add_argument("--unique-reads", action="store_true",
@@ -68,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.perf_counter()
     logger.info("loading annotation: gtf=%s fasta=%s", args.gtf, args.fasta)
-    annotation = load_annotation(args.gtf, args.fasta)
+    annotation = load_annotation(args.gtf, args.fasta, cache_dir=args.cache_dir)
     offsets = read_offsets(args.offsets)
     result = run_orfquant(
         annotation, bam_path=args.bam, offsets=offsets,
