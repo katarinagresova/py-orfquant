@@ -290,6 +290,16 @@ def select_quantify_orfs(
     reads_key = "ureads" if uniq_signal else "reads"
 
     # --- ORF-level parsimony (same set-cover as select_txs) ---
+    # ORFquant runs the parsimony over ``c(exbin, junc)`` -- exon bins (genomic
+    # order) followed by junctions (per-ORF order), NOT genomically interleaved
+    # (orfquant.R 1267, 1287) -- which is the order ``_build_orf_features``
+    # returns. That ordering is load-bearing: it places an ORF's 5' *unique*
+    # junction AFTER the shared read-bearing exons, so a redundant same-gene
+    # isoform accrues an extra internal zero-read feature and loses the tie-break
+    # in :func:`select_parsimony` (drops e.g. the TBX1 / UBE2L3 redundant
+    # isoforms). ``select_txs`` instead sorts its features (orfquant.R 676),
+    # which is why :func:`pyorfquant.select._build_features` sorts but this does
+    # not -- the two ORFquant selection passes deliberately differ here.
     rank = {oid: i for i, oid in enumerate(order)}
     parsimony_feats = [
         (f["start"], f["end"], f["orfs"], f[reads_key]) for f in feats
@@ -297,10 +307,16 @@ def select_quantify_orfs(
     kept = select_parsimony(parsimony_feats, rank) if len(order) > 1 else order
 
     # --- iterative deconvolution + per-ORF-% cutoff ---
-    for f in feats:
+    # The deconvolution's group construction uses ``sort(unlist(feats))``
+    # (orfquant.R 1784) -- genomically sorted, unlike the parsimony above -- so
+    # feed it the sorted view (exon/junction interleaved by position).
+    feats_sorted = sorted(
+        feats, key=lambda f: (f["start"], f["end"], f["is_junction"])
+    )
+    for f in feats_sorted:
         f["cov"] = f[reads_key] / f["width"] if f["width"] else 0.0
     final, p_sites, pct = _deconvolve_iterate(
-        kept, feats, gene_of, ps_raw, reads_key, cutoff_pct
+        kept, feats_sorted, gene_of, ps_raw, reads_key, cutoff_pct
     )
 
     keep_set = set(final)
@@ -371,8 +387,10 @@ def _build_orf_features(region_orfs, blocks, cov_all, cov_uniq, junctions):
             "reads": rr, "ureads": uu, "is_junction": True, "width": JUNCTION_COV_LEN,
         })
 
-    # dedup by (range, type) — ORFquant line 1287
-    feats.sort(key=lambda f: (f["start"], f["end"], f["is_junction"]))
+    # dedup by (range, type) — ORFquant line 1287 — preserving the build order
+    # (exon bins genomic-sorted, then junctions in per-ORF unlist order). This is
+    # ORFquant's ``c(exbin, junc)`` parsimony feature order; it is NOT globally
+    # sorted (select_quantify_orfs sorts separately for the deconvolution).
     seen: set[tuple] = set()
     deduped: list[dict] = []
     for f in feats:
