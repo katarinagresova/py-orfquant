@@ -118,3 +118,28 @@ def chr22_uorf_tracks(chr22_uorf_annotation):
     bam = require_fixture("chr22_uorf_region.bam")
     offsets = read_offsets(str(require_fixture("chr22_uorf_rl_cutoff.txt")))
     return psites_from_bam(str(bam), chr22_uorf_annotation, offsets)
+
+
+# --- chr22 *disagreement* fixture: whole-genome py-vs-ORFquant divergences ---
+# Nine chr22 genes where py-orfquant and ORFquant disagreed on the whole-genome
+# SRR15513199 run, carved by scripts/build_diff_fixtures.py with ORFquant ground
+# truth from scripts/dump_orfquant_diff_ground_truth.R. Running both tools on the
+# identical carve reproduces the divergence in isolation (see
+# test_ground_truth_diff for which genes reproduce). Shares the chr22 genome
+# FASTA, so the same PYORFQUANT_CHR22_FASTA gate applies.
+
+
+@pytest.fixture(scope="session")
+def chr22_diff_annotation():
+    from pyorfquant import load_annotation
+    gtf = require_fixture("chr22_diff_region.gtf")
+    fasta = require_fasta()
+    return load_annotation(str(gtf), fasta)
+
+
+@pytest.fixture(scope="session")
+def chr22_diff_tracks(chr22_diff_annotation):
+    from pyorfquant.psites import psites_from_bam, read_offsets
+    bam = require_fixture("chr22_diff_region.bam")
+    offsets = read_offsets(str(require_fixture("chr22_diff_rl_cutoff.txt")))
+    return psites_from_bam(str(bam), chr22_diff_annotation, offsets)
