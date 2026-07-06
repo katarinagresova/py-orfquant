@@ -1,13 +1,19 @@
 # py-orfquant — testing handoff
 
 Self-contained context for working on **testing** `py-orfquant`. Updated
-2026-07-03. Reflects the actual state of `~/py-orfquant`.
+2026-07-06. Reflects the actual state of `~/py-orfquant`.
 
 **Milestone (2026-07-03):** the genomic Ribo-seq BAMs + GENCODE v47 reference at
 `/fast/AG_Ohler/Katarina/wf-transcode-ribostan/resources` unblocked the full
 pipeline. The genomic P-site pipeline, `run_orfquant`, `select_txs`, quantify,
 readthrough, and the writers/CLI are implemented and validated **end-to-end
-against a real ORFquant run** on chr22 fixtures. **69 tests pass, ruff clean.**
+against a real ORFquant run** on chr22 fixtures.
+
+**Update (2026-07-06):** the full `select_quantify_ORFs` stage is now ported
+(ORF-level parsimony + `unqs`/`unqs_adj` deconvolution + `total_Psites` scaling +
+iterative `cutoff_pct` pruning), validated on a new 7-gene / 16-ORF chr22 uORF
+fixture that matches ORFquant's ORF set and quantification exactly. Closed
+OPEN_ISSUES B3b + B5b. **77 tests pass, ruff clean.**
 
 ---
 
@@ -34,8 +40,9 @@ ground-truth oracle.** Not a line-by-line port — same results, idiomatic Pytho
     detect.py      # select_start + calc_orf_pval + F-test filter           [TESTED vs ORFquant]
     classify.py    # ORF category tree (uORF/dORF/...)                      [TESTED vs ORFquant]
     psites.py      # genomic BAM -> P-site tracks + GenomeCoverage          [TESTED vs ORFquant]
-    select.py      # select_txs isoform parsimony set-cover                 [TESTED vs ORFquant e2e]
-    quantify.py    # P_sites/pct/ORFs_pM + total_Psites deconvolution       [TESTED]
+    select.py      # select_txs parsimony + shared select_parsimony         [TESTED vs ORFquant e2e]
+    quantify.py    # select_quantify_orfs: ORF parsimony + unqs/unqs_adj     [TESTED vs ORFquant e2e]
+                   #   deconvolution + total_Psites + cutoff_pct pruning
     pipeline.py    # run_orfquant (BAM->ORFs) + detect_and_classify         [TESTED vs ORFquant]
     readthrough.py # stop-to-stop readthrough enumeration + test            [TESTED]
     io.py          # results TSV/parquet, protein FASTA, GTF, BED12         [TESTED]
@@ -44,13 +51,16 @@ ground-truth oracle.** Not a line-by-line port — same results, idiomatic Pytho
   tests/
     unit/          sequence,intervals,orfs,periodicity,classify,psites,quantify,io,readthrough
     integration/   test_annotation_pipeline.py (synthetic),
-                   test_ground_truth_{annotation,psites,orfs}.py (real chr22 vs ORFquant)
-    data/reference/  ref_*.tsv (component GT) + gt_*.tsv (end-to-end GT)
-    data/fixtures/   chr22_region.gtf, chr22_region.bam(+.bai), rl_cutoff.txt
+                   test_ground_truth_{annotation,psites,orfs}.py (real chr22 vs ORFquant),
+                   test_ground_truth_uorf.py (7-gene / 16-ORF multi-ORF fixture)
+    data/reference/  ref_*.tsv (component GT) + gt_*.tsv (end-to-end GT, incl gt_chr22_uorf_orfs.tsv)
+    data/fixtures/   chr22_region.*, chr22_uorf_region.* (GTF/BAM/+.bai), rl_cutoff.txt, chr22_uorf_rl_cutoff.txt
   scripts/
-    dump_orfquant_ref.R            # component fixtures (get_orfs, F-test, classify grid)
-    dump_orfquant_ground_truth.R   # end-to-end chain: annotation + P-sites + ORFs
-    build_test_fixtures.py         # rebuilds the chr22 region GTF/BAM/offsets
+    dump_orfquant_ref.R                 # component fixtures (get_orfs, F-test, classify grid)
+    dump_orfquant_ground_truth.R        # end-to-end chain: annotation + P-sites + ORFs
+    dump_orfquant_uorf_ground_truth.R   # same chain on the multi-ORF uORF fixture
+    build_test_fixtures.py              # rebuilds the chr22 region GTF/BAM/offsets
+    build_uorf_fixtures.py              # carves the 7-gene multi-ORF uORF fixture
 ```
 
 ## 3. Environments
@@ -59,7 +69,7 @@ ground-truth oracle.** Not a line-by-line port — same results, idiomatic Pytho
   ```bash
   cd ~/py-orfquant
   uv venv --python 3.12 && uv pip install -e '.[dev,viz]'   # if .venv missing
-  .venv/bin/python -m pytest -q      # 69 tests
+  .venv/bin/python -m pytest -q      # 77 tests
   .venv/bin/ruff check src tests scripts
   ```
 - **Genome FASTA** for the end-to-end tests is large and lives outside the repo.
@@ -73,7 +83,7 @@ ground-truth oracle.** Not a line-by-line port — same results, idiomatic Pytho
   conda run -n ribostan Rscript ~/py-orfquant/scripts/dump_orfquant_ground_truth.R
   ```
 
-## 4. Current test status — 69 pass, ruff clean
+## 4. Current test status — 77 pass, ruff clean
 
 | Test file | Kind | Checks against |
 |---|---|---|
@@ -84,6 +94,7 @@ ground-truth oracle.** Not a line-by-line port — same results, idiomatic Pytho
 | `integration/test_ground_truth_annotation.py` | **Tier C** | `gt_cds_txs_coords.tsv`, `gt_start_stop_codons.tsv`, `gt_stop_in_gtf.txt` (70 coding tx exact) |
 | `integration/test_ground_truth_psites.py` | **Tier D (P-sites)** | `gt_P_sites_{all,uniq,uniq_mm}.tsv` + `gt_junctions.tsv` (position-for-position exact) |
 | `integration/test_ground_truth_orfs.py` | **Tier D (e2e)** | `gt_orfs.tsv` — `run_orfquant` reproduces ORFquant's 5 ORFs: tx, coords, category, pval, P_sites, ORF_pct, ORFs_pM, protein |
+| `integration/test_ground_truth_uorf.py` | **Tier D (e2e, multi-ORF)** | `gt_chr22_uorf_orfs.tsv` — exact ORF set (16, no extras/misses) + category, protein, raw & assigned P_sites, ORF_pct, ORFs_pM, pval on overlapping/uORF genes |
 | `integration/test_annotation_pipeline.py` | integration | synthetic genome end-to-end |
 
 End-to-end tests carry `@pytest.mark.groundtruth` and skip if the genome FASTA or
@@ -106,23 +117,25 @@ the `ribostan` env. Two dumpers:
   non-circular chr22.
 
 To regenerate fixtures from scratch: `build_test_fixtures.py` (region GTF/BAM/
-offsets) then `dump_orfquant_ground_truth.R` (the `gt_*.tsv`).
+offsets) then `dump_orfquant_ground_truth.R` (the `gt_*.tsv`). For the multi-ORF
+uORF fixture: `build_uorf_fixtures.py` then `dump_orfquant_uorf_ground_truth.R`
+(`gt_chr22_uorf_orfs.tsv`). Both dumpers use the same shims and both tools run on
+the identical committed fixture, so quantification is directly comparable.
 
 ## 6. What is validated vs still open
 
 **Validated exactly vs ORFquant:** annotation (cds_txs_coords, start/stop codons,
 stop_in_gtf), P-site tracks (all/uniq/uniq_mm + junctions), ORF detection
 (get_orfs → select_start → F-test), classification, and the full `run_orfquant`
-ORF set with quantification.
+ORF set with quantification — on both the shallow chr22 fixture (5 ORFs) and the
+multi-ORF chr22 uORF fixture (16 ORFs incl. uORF/dORF/overl_dORF/nested/novel),
+where the `select_quantify_ORFs` parsimony + `total_Psites` deconvolution +
+`cutoff_pct` pruning reproduce ORFquant's ORF set and assigned P_sites exactly.
 
 **Open (see `OPEN_ISSUES.md` B'/C):**
-- Deeper / uORF-bearing fixture — the chr22 sample is shallow (5 ORFs, no clean
-  out-of-CDS uORF, one ORF per gene). The uORF path is validated at the component
-  level but not end-to-end; a deeper BAM would also exercise the overlapping
-  quantification fallbacks (B3b) and a multi-ORF gene.
 - `ORF_category_Tx_compatible` / `ORF_category_Gen` not computed (B5c).
-- Representative-isoform tie-break among genomically-identical ORFs may pick a
-  different (equivalent) transcript label on other datasets (B5b).
+- The degenerate `unqs_adj` imputation branches (all-NA / all-zero features) are
+  ported faithfully but not triggered by any committed fixture, so untested e2e.
 - `mypy` config exists but is not enforced.
 
 ## 7. Coordinate & behaviour contract

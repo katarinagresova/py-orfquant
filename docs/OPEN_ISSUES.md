@@ -114,7 +114,7 @@ fold). Comparison is on the committed chr22 fixtures.
 |---|---|---|
 | B1 🔴 | End-to-end `run_orfquant` parity (Tier D) | **DONE.** `run_orfquant` reproduces ORFquant's 5 chr22-fixture ORFs exactly: transcript, coords, category, p-value, P_sites, ORF_pct_P_sites, ORFs_pM, protein. (`tests/integration/test_ground_truth_orfs.py`) |
 | B2 🔴 | `psites.py` on a real genomic BAM | **DONE.** all / unique / unique+mismatch P-site tracks and annotated junction counts match ORFquant's `prepare_for_ORFquant` position-for-position (`test_ground_truth_psites.py`). |
-| B3 🟡 | `quantify.py` `total_Psites` deconvolution | **DONE for the validated case.** `quantify_orfs` (single-ORF-per-gene) is exact vs ground truth; `deconvolve_overlapping` implements the unique-feature + `total_Psites` group scaling with a hand-verified unit test. Remaining: the `unqs_adj` NA-imputation and iterative per-ORF-% cutoff fallbacks (see B3b). |
+| B3 🟡 | `quantify.py` `total_Psites` deconvolution | **DONE.** `quantify.select_quantify_orfs` ports ORFquant's full `select_quantify_ORFs`: ORF-level parsimony set-cover, `unqs`/`unqs_adj` (with NA/zero imputation fallbacks), `total_Psites` group scaling and the iterative `cutoff_pct` removal. Reproduces the exact ORF set **and** the assigned `P_sites` / `ORF_pct_P_sites` / `ORFs_pM` on the multi-ORF chr22 uORF fixture (`test_ground_truth_uorf.py`). Closes B3b + B5b. |
 | B4 🟡 | `readthrough.py` | **DONE (core).** stop-to-stop enumeration + periodicity test on the residual region; unit-tested. Not yet compared to ORFquant's beta output. |
 | B5 🟡 | `select_txs` parsimony set-cover | **DONE.** nested removal + single greedy covering pass ported; selects the transcripts that reproduce the exact ORF set. |
 | B6 🟡 | Optional L-BFGS-B `optimiz` quantifier | not implemented (off by default in ORFquant too). |
@@ -125,23 +125,31 @@ fold). Comparison is on the committed chr22 fixtures.
 
 ## B'. New known differences (introduced by the end-to-end port)
 
-### B3b 🟡 Overlapping-ORF quantification fallbacks not reproduced
-`deconvolve_overlapping` implements the main path (unique-feature ratio →
-`total_Psites` group scaling). ORFquant additionally imputes `unqs_adj` for ORFs
-with no unique feature and iterates a per-ORF-percentage cutoff
-(`cutoff_pct=2`) until stable (`select_quantify_ORFs` 1569–1778, 2021–2046).
-These only reshape borderline low-coverage overlapping ORFs; the chr22 fixture has
-one ORF per gene so they are untested. Needs a multi-ORF-per-gene fixture.
+### B3b ✅ Overlapping-ORF quantification fallbacks — RESOLVED
+`quantify.select_quantify_orfs` now ports the full `select_quantify_ORFs`
+iteration (`orfquant.R` 1505–2063): the `unqs_adj` NA/zero imputation blocks
+(1569–1778) and the iterative per-ORF-percentage cutoff (`cutoff_pct=2`,
+2035–2046) that drops sub-cutoff ORFs and re-quantifies until stable. Validated
+on the multi-ORF-per-gene chr22 uORF fixture (`test_ground_truth_uorf.py`):
+assigned `P_sites`, `ORF_pct_P_sites` and `ORFs_pM` match ORFquant to rounding.
+One load-bearing subtlety was reproduced exactly — ORFquant's `total_Psites`
+group construction (1890–1919) is **not** connected components: an all-new
+feature appends its members as separate singletons and the merge step only
+matches singleton groups (an R list→character coercion quirk), which isolates a
+uORF that shares only its first exon with the host CDS so its scale reaches 1.
+See `quantify._orfquant_groups`.
 
-### B5b 🟡 Representative isoform among genomically-identical ORFs
-When several isoforms of a gene yield the *same* genomic ORF, ORFquant keeps one
-representative (recording the rest in `compatible_with`). The kept transcript
-depends on the TxDb transcript ordering. We match it by ordering the
-compatible-ORF collapse by GTF appearance (`select._annotation_order`), which
-reproduces all 5 chr22-fixture representatives — but this tie-break is not
-guaranteed identical to ORFquant's TxDb order on every dataset. The **genomic
-ORF, category, p-value and quantification are invariant** to this choice; only the
-`transcript_id` label and its transcript-space coordinates can differ.
+### B5b ✅ "Extra" ORFs on multi-isoform genes — RESOLVED (and re-diagnosed)
+Originally attributed to representative-isoform choice among *genomically
+identical* ORFs. The multi-ORF fixture showed the real cause: the "extra"
+py-only ORFs were **genomically distinct** ORFs that ORFquant *also detects* but
+then **drops** in `select_quantify_ORFs` — via its ORF-level parsimony set-cover
+(nested ORFs, e.g. an N-truncation subsumed by the full CDS) and its per-ORF-%
+cutoff. py-orfquant previously ran no such stage, so it kept them. Porting
+`select_quantify_orfs` (B3) removes all of them: the chr22 uORF fixture now
+matches ORFquant's ORF set exactly (no extras, none missed). The genomically-
+identical collapse (`pipeline._collapse_compatible`, `compatible_with`) is a
+separate, still-correct step that runs *before* this stage.
 
 ### B5c 🟡 `ORF_category_Tx_compatible` not computed
 ORFquant reports both `ORF_category_Tx` (vs the host transcript's CDS) and
@@ -151,11 +159,14 @@ the `_compatible` variant, which needs the full `annotate_ORFs` compatible-tx
 resolution. Genomic categories (`ORF_category_Gen`) are likewise not yet produced.
 
 ## C. Validation gaps to close
-- **Deeper / uORF-bearing fixture.** The chr22 sample is shallow: ORFquant calls
-  5 ORFs (N_truncation / nested / dORF / ORF_annotated), no clean out-of-CDS
-  uORF. The scientifically-critical uORF path is validated at the component level
-  (classification grid, periodicity, detection on real transcripts) but a
-  deeper BAM / different locus would give an end-to-end uORF + a multi-ORF-per-gene
-  gene to exercise B3b.
+- ~~Deeper / uORF-bearing + multi-ORF-per-gene fixture.~~ **Closed.** The 7-gene
+  chr22 uORF fixture (`build_uorf_fixtures.py` → `dump_orfquant_uorf_ground_truth.R`
+  → `test_ground_truth_uorf.py`, 16 ORFs) gives end-to-end uORF / dORF / overl_dORF
+  / nested / novel calls and multi-ORF-per-gene loci, matching ORFquant's ORF set
+  and quantification exactly (exercises B3/B3b/B5b).
+- **Degenerate `unqs_adj` imputation branches** (all-NA / all-zero features) are
+  ported but not triggered by any committed fixture — a fully-overlapping locus
+  with no unique features would be needed to validate them end-to-end.
+- `ORF_category_Tx_compatible` / `ORF_category_Gen` (B5c) still not produced.
 - `spec_coef` (adaptive spectrum) differs by ≤~8% from R (as in `py-ribostan`);
   used only for nested-ORF tie-breaks; changed no call in testing.

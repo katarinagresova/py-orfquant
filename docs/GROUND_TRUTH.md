@@ -60,6 +60,20 @@ carves a multi-gene window (`chr22:36.05–36.60 Mb`: MYH9, EIF3D, APOL cluster,
 TXN2, FOXRED2) out of GENCODE v47 + a real GENCODE-Pilot Ribo-seq sample, and
 derives the P-site offset table by a start-codon metagene.
 
+**Multi-ORF / uORF end-to-end fixture.** A second, richer chr22 fixture exercises
+the out-of-CDS and overlapping-ORF paths the shallow one misses:
+```bash
+.venv/bin/python scripts/build_uorf_fixtures.py           # carve fixture
+conda run -n ribostan Rscript scripts/dump_orfquant_uorf_ground_truth.R
+```
+`build_uorf_fixtures.py` carves 7 well-expressed chr22 genes (TCN2, RANBP1,
+TXNRD2, PISD, PPIL2, DDT, TOP3B) from the deeper SRR15513199 sample into
+`tests/data/fixtures/chr22_uorf_region.{gtf,bam}` + `chr22_uorf_rl_cutoff.txt`
+(the sample's real RiboseQC offsets); the R dumper runs the same chain on it and
+writes `gt_chr22_uorf_orfs.tsv` (16 ORFs: uORF, dORF, overl_dORF, nested, novel,
+multi-ORF-per-gene). Both tools run on the identical committed fixture, so every
+tier — including library-normalised quantification — is directly comparable.
+
 The classification grid uses a **verbatim copy** of ORFquant's last-true-wins `if`
 cascade (a pure function of four coordinates), so it is genuine ORFquant logic.
 
@@ -76,9 +90,14 @@ cascade (a pure function of four coordinates), so it is genuine ORFquant logic.
 - `test_ground_truth_orfs.py` — `run_orfquant` reproduces ORFquant's 5 chr22 ORFs
   exactly: transcript, coordinates, category, p-value, P_sites, ORF_pct_P_sites,
   ORFs_pM, and protein sequence.
+- `test_ground_truth_uorf.py` — `run_orfquant` on the 7-gene uORF fixture matches
+  ORFquant's **ORF set exactly** (16 ORFs, no extras / none missed) and every
+  tier: category, protein, raw + assigned `P_sites`, `ORF_pct_P_sites`, `ORFs_pM`,
+  p-value — exercising the `select_quantify_ORFs` parsimony + `total_Psites`
+  deconvolution + `cutoff_pct` pruning on multi-ORF / overlapping genes.
 - `test_annotation_pipeline.py` — synthetic-genome smoke test (uORF + CDS).
 
-Run: `pytest -q` (69 tests). Ground-truth tests carry the `groundtruth` marker and
+Run: `pytest -q` (77 tests). Ground-truth tests carry the `groundtruth` marker and
 `skip` if the genome FASTA or `gt_*.tsv` fixtures are absent.
 
 ## Coverage tiers (from DESIGN.md)
@@ -87,14 +106,15 @@ Run: `pytest -q` (69 tests). Ground-truth tests carry the `groundtruth` marker a
 - **B — classification**: ✅ matches the R cascade.
 - **C — annotation build**: ✅ real chr22 GENCODE v47 vs `prepare_annotation_files`.
 - **D — end-to-end `run_ORFquant`**: ✅ P-site tracks and the full ORF set (with
-  quantification) match a real ORFquant run on the chr22 fixtures.
+  quantification) match a real ORFquant run on **both** chr22 fixtures — the
+  shallow 5-ORF one and the 7-gene / 16-ORF uORF fixture.
 
 ## Remaining ground-truth gaps
 
-The chr22 sample is shallow — ORFquant calls 5 ORFs (N_truncation / nested / dORF
-/ ORF_annotated), one per gene, with no clean out-of-CDS uORF and no multi-ORF
-gene. A deeper BAM or a different locus would add: an end-to-end **uORF** call
-(the lab's headline case, currently validated only at the component level), a
-**multi-ORF-per-gene** gene to exercise the overlapping `total_Psites`
-deconvolution, and `ORF_category_Tx_compatible` / `ORF_category_Gen` coverage. See
-`OPEN_ISSUES.md` §B'/C.
+The end-to-end **uORF** call and the **multi-ORF-per-gene** overlapping
+`total_Psites` deconvolution — previously validated only at the component level —
+are now covered by the chr22 uORF fixture (`test_ground_truth_uorf.py`), which
+matches ORFquant exactly. What remains untested against a real run:
+`ORF_category_Tx_compatible` / `ORF_category_Gen` (not yet computed, B5c), and the
+degenerate `unqs_adj` imputation branches (all-NA / all-zero) that no committed
+fixture triggers. See `OPEN_ISSUES.md` §B'/C.

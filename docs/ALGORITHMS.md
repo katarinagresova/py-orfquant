@@ -183,15 +183,31 @@ reads only. Steps:
 4. Optional `optimiz` (**off by default**): L-BFGS-B fit of per-ORF `[0,1]` scale
    factors minimising mean-abs-diff between predicted and observed per-feature
    coverage. *Not* an EM.
-5. `scaling="total_Psites"` (default): group ORFs into connected components over
-   shared features; rescale each group so `Σ assigned P-sites = Σ observed
-   feature P-sites`. Then `P_sites[i] = P_sites_raw[i] · min(1, final_scale·unqs)`.
+5. `scaling="total_Psites"` (default): group ORFs (`orfgrps`, lines 1890-1919),
+   then rescale each group so `Σ assigned P-sites = Σ observed feature P-sites`.
+   Then `P_sites[i] = P_sites_raw[i] · min(1, final_scale·unqs)`.
+   **The grouping is NOT connected components** — it is order-dependent and
+   quirky: iterating features in genomic order, a feature whose members are *all*
+   still ungrouped appends each as a *separate singleton*, and the merge step
+   (`which(orfgrps %in% fezzo)`) matches only *singleton* groups (an R
+   list→character coercion artefact). So ORFs that first co-occur in an all-new
+   feature stay separate unless a later feature re-links a singleton. This is
+   **load-bearing**: it isolates e.g. a uORF sharing only its (all-new) first
+   exon with the host CDS into its own group, letting its scale reach 1 and its
+   `P_sites` equal `P_sites_raw`. `pyorfquant.quantify._orfquant_groups`
+   reproduces this exactly (getting it "right" as true components drops the uORF).
 6. `ORF_pct_P_sites` (per-gene %), `ORF_pct_P_sites_pN` (length-normalised %).
-7. Cutoffs (iterated until none removed): `cutoff_pct=2` (min % of gene
-   translation; the only active default), `cutoff_cums=NA`, `cutoff_P_sites=NA`.
+7. Cutoffs, iterated until none removed (each round re-runs steps 3-6 on the
+   survivors): `cutoff_pct=2` (min % of gene translation; the only active
+   default), `cutoff_cums=NA`, `cutoff_P_sites=NA`. ORFs below the cutoff are
+   dropped from the results, not just zeroed.
 
 *Signature defaults differ from the docstring* (`NA/2/NA` vs `99/1/10`) — we take
 the signature values.
+
+`pyorfquant` ports the full function in `quantify.select_quantify_orfs`, run
+per gene region between detection and classification (as in ORFquant), so the
+final ORF set is already pruned and quantified before classification.
 
 ---
 

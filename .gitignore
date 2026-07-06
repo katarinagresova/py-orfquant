@@ -19,3 +19,9 @@ tests/data/*.bam.bai
 scratch*/
 *.RData
 *.rda_tmp
+
+# Snakemake
+.snakemake/
+data/
+logs/
+results/

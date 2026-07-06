@@ -91,8 +91,9 @@ Modular `src/pyorfquant/`, one concern per module, dependencies pointing
 | `psites.py` | `prepare_for_ORFquant`, `get_ps_fromsplice{plus,min}` | Genomic BAM → splice-aware P-site tracks (all/unique/unique+mm), offset application, junction counts |
 | `orfs.py` | `get_orfs` | Enumerate ORFs in a transcript sequence (3 frames, start-codon policy, stop-exclusive) |
 | `periodicity.py` | `take_Fvals_spect`, `calc_orf_pval` | Multitaper Thomson F-test at 1/3, p-value, in-frame fraction |
-| `detect.py` | `select_txs`, `detect_translated_orfs`, `select_start` | Transcript selection, ORF detection wiring, start selection |
-| `quantify.py` | `select_quantify_ORFs` | Feature build, nested-ORF removal, unique-feature deconvolution, `total_Psites` scaling, cutoffs |
+| `detect.py` | `detect_translated_orfs`, `select_start` | ORF detection wiring, start selection |
+| `select.py` | `select_txs` (+ shared `select_parsimony`) | Per-region feature build (exon bins + junctions) and the parsimonious set-cover; reused for ORF-level selection in `quantify` |
+| `quantify.py` | `select_quantify_ORFs` | ORF-genomic feature build, ORF-level parsimony (via `select.select_parsimony`), unique-feature `unqs`/`unqs_adj` deconvolution, `total_Psites` group scaling, iterative `cutoff_pct` pruning |
 | `classify.py` | `annotate_ORFs`, `annotate_splicing` | ORF category trees (tx / tx-compatible / genomic), NMD flag, splice annotation |
 | `readthrough.py` | `get_reathr_seq`, `detect_readthrough` | Stop-codon readthrough detection |
 | `pipeline.py` | `ORFquant`, `run_ORFquant` | Per-region driver + whole-run orchestration, parallelism |
@@ -134,7 +135,7 @@ Coverage tiers:
 | **A — numerical core** | `get_orfs`, `take_Fvals_spect`, `calc_orf_pval`, `select_start`, `from_tx_togen` | Call the sourced ORFquant function on fixed inputs; dump outputs. Python must match (coords exact; F-stat/p-value ~1e-6). |
 | **B — classification** | `annotate_ORFs` tx & genomic decision trees | A faithful R replica of the exact `if`-cascade (lines 2782–2800 / 2928–2980) is dumped over a grid of (start, stop, ann_start, ann_stop, strand) cases. Python's `classify.py` must match every label. |
 | **C — annotation build** | `prepare_annotation_files` on real chr22 GENCODE v47 | ✅ `cds_txs_coords` / start-stop codons / `stop_in_gtf` dumped from the real ORFquant chain; `load_annotation` matches all 70 coding transcripts. |
-| **D — end-to-end** | full `run_ORFquant` (P-sites + ORFs) | ✅ P-site tracks (all/uniq/uniq_mm + junctions) match position-for-position; `run_orfquant` reproduces the 5 chr22 ORFs exactly (category, pval, P_sites, ORFs_pM, protein). See [`GROUND_TRUTH.md`](GROUND_TRUTH.md). |
+| **D — end-to-end** | full `run_ORFquant` (P-sites + ORFs) | ✅ P-site tracks (all/uniq/uniq_mm + junctions) match position-for-position; `run_orfquant` reproduces the 5 chr22 ORFs exactly (category, pval, P_sites, ORFs_pM, protein), **and** the richer 7-gene chr22 uORF fixture (16 ORFs: uORF/dORF/overl_dORF/nested/novel, multi-ORF-per-gene) matches ORFquant's ORF set and quantification exactly — incl. the `select_quantify_ORFs` parsimony + `total_Psites` deconvolution + `cutoff_pct` pruning. See [`GROUND_TRUTH.md`](GROUND_TRUTH.md). |
 
 Test data: committed chr22 fixtures (`tests/data/fixtures/`: region GTF, indexed
 genomic BAM, offset table) carved from GENCODE v47 + a real GENCODE-Pilot Ribo-seq
@@ -165,20 +166,20 @@ not committed; tests skip if absent).
 
 ## 6. Implemented vs. deferred
 
-**Implemented + validated against ORFquant (69 tests, ruff clean):**
+**Implemented + validated against ORFquant (77 tests, ruff clean):**
 - `sequence`, `intervals`, `annotation` (GTF→models, stop_codon folded into CDS),
   `orfs`, `periodicity`, `detect` (select_start + calc_orf_pval), `classify`.
 - `psites` (genomic BAM → all/uniq/uniq_mm P-site tracks + junctions), `select`
-  (isoform-parsimony `select_txs`), `quantify` (per-gene P_sites/pct/ORFs_pM +
-  `total_Psites` overlapping deconvolution), `pipeline.run_orfquant` (whole run),
-  `readthrough`, `io` (TSV/parquet/GTF/FASTA/BED12), `cli`.
-- Ground-truth harness: component fixtures + the real ORFquant chain on chr22.
+  (isoform-parsimony `select_txs`), `quantify` (full `select_quantify_orfs`:
+  ORF-level parsimony + unique-feature `unqs`/`unqs_adj` deconvolution +
+  `total_Psites` group scaling + iterative `cutoff_pct` pruning → per-gene
+  P_sites/pct/ORFs_pM), `pipeline.run_orfquant` (whole run), `readthrough`,
+  `io` (TSV/parquet/GTF/FASTA/BED12), `cli`.
+- Ground-truth harness: component fixtures + the real ORFquant chain on both the
+  shallow chr22 fixture (5 ORFs) and the multi-ORF chr22 uORF fixture (16 ORFs).
 
 **Deferred / partial (tracked in `OPEN_ISSUES.md` §B'/C):**
-- Overlapping-quantification NA-imputation + iterative cutoff fallbacks (B3b) —
-  the fixture has one ORF per gene, so untested.
 - `ORF_category_Tx_compatible` / `ORF_category_Gen` (B5c).
-- Deeper / uORF-bearing + multi-ORF-per-gene fixture (the chr22 sample is shallow).
 - Optional L-BFGS-B quantifier (B6); parallelism over regions (B8); GFF2 GTF (B10).
 
 The scientifically decisive, uORF-relevant pieces (ORF enumeration, periodicity,

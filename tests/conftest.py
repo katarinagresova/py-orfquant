@@ -94,3 +94,27 @@ def chr22_tracks(chr22_annotation):
     bam = require_fixture("chr22_region.bam")
     offsets = read_offsets(str(require_fixture("rl_cutoff.txt")))
     return psites_from_bam(str(bam), chr22_annotation, offsets)
+
+
+# --- richer chr22 fixture: uORF / dORF / overl_dORF / nested / multi-ORF ----
+# Seven well-expressed chr22 genes from the deeper SRR15513199 sample, carved by
+# scripts/build_uorf_fixtures.py, with ORFquant ground truth from
+# scripts/dump_orfquant_uorf_ground_truth.R. Exercises the out-of-CDS / multi-ORF
+# paths the shallow chr22_region fixture (one ORF per gene, no clean uORF) misses.
+# Shares the chr22 genome FASTA, so the same PYORFQUANT_CHR22_FASTA gate applies.
+
+
+@pytest.fixture(scope="session")
+def chr22_uorf_annotation():
+    from pyorfquant import load_annotation
+    gtf = require_fixture("chr22_uorf_region.gtf")
+    fasta = require_fasta()
+    return load_annotation(str(gtf), fasta)
+
+
+@pytest.fixture(scope="session")
+def chr22_uorf_tracks(chr22_uorf_annotation):
+    from pyorfquant.psites import psites_from_bam, read_offsets
+    bam = require_fixture("chr22_uorf_region.bam")
+    offsets = read_offsets(str(require_fixture("chr22_uorf_rl_cutoff.txt")))
+    return psites_from_bam(str(bam), chr22_uorf_annotation, offsets)

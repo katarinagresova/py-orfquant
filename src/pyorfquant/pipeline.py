@@ -30,7 +30,7 @@ from .detect import detect_translated_orfs_in_tx
 from .intervals import tx_interval_to_genome
 from .models import Annotation, ORFquantResult
 from .psites import GenomeCoverage, PsiteTracks, psites_from_bam
-from .quantify import quantify_orfs
+from .quantify import orfs_pm, select_quantify_orfs
 from .select import reduce_gene_regions, select_txs
 from .sequence import Genome
 
@@ -72,11 +72,15 @@ def _worker_init() -> None:
 
 
 def _process_region(reg):
-    """Full per-region pipeline: gate -> select_txs -> detect -> collapse.
+    """Full per-region pipeline: gate -> select_txs -> detect -> collapse -> quantify.
 
     Returns ``(selected, region_orfs_or_None, blocks_or_None)`` where ``selected``
     is whether the region passed the gate and had selectable transcripts (for the
-    ``n_signal`` counter). Reads shared state from :data:`_WORKER_CTX`.
+    ``n_signal`` counter). ORFquant runs ``select_quantify_ORFs`` here, per region,
+    which BOTH prunes ORFs (ORF-level parsimony + iterative per-ORF-% cutoff) and
+    assigns their deconvolved ``P_sites`` -- so the returned ORFs are already the
+    final surviving set with ``p_sites_norm`` / ``orf_pct_p_sites`` attached. Reads
+    shared state from :data:`_WORKER_CTX`.
     """
     c = _WORKER_CTX
     cov_all = c["cov_all"]
@@ -93,7 +97,15 @@ def _process_region(reg):
     )
     if region_orfs.empty:
         return (True, None, None)
-    return (True, _collapse_compatible(region_orfs, region_blocks), region_blocks)
+    collapsed = _collapse_compatible(region_orfs, region_blocks)
+    collapsed = _attach_gene_info(collapsed, c["annotation"])
+    quantified, kept_blocks = select_quantify_orfs(
+        collapsed, region_blocks, cov_all, c["cov_uniq"], c["tracks"].junctions,
+        uniq_signal=c["uniq_signal"],
+    )
+    if quantified.empty:
+        return (True, None, None)
+    return (True, quantified, kept_blocks)
 
 
 def detect_and_classify(
@@ -313,11 +325,25 @@ def run_orfquant(
     if not frames:
         return ORFquantResult(orfs=_empty_result_frame(), genomic={})
     orfs = pd.concat(frames, ignore_index=True)
-    logger.info("run_orfquant: classifying and quantifying %d ORFs", len(orfs))
+    logger.info("run_orfquant: classifying %d ORFs", len(orfs))
+    # P_sites (p_sites_norm) and per-gene ORF_pct_P_sites are assigned per region
+    # in select_quantify_orfs; ORFs_pM is a transcriptome-wide TPM over the final
+    # assigned P_sites, so it is computed once here (ORFquant orfquant.R 3244-3246).
     orfs = classify_orfs(orfs, annotation)
-    orfs = _attach_gene_info(orfs, annotation)
-    orfs = quantify_orfs(orfs)
+    orfs = _finalize_orfs_pm(orfs)
     return ORFquantResult(orfs=orfs, genomic=genomic)
+
+
+def _finalize_orfs_pm(orfs: pd.DataFrame) -> pd.DataFrame:
+    """Transcriptome-wide ``ORFs_pM`` from the assigned ``p_sites_norm``.
+
+    ``(P_sites / width) * 1e6 / sum(P_sites / width)`` over ORFs with a finite
+    assigned P_sites (ORFquant excludes ``NA`` P_sites from the normaliser).
+    """
+    ps = orfs["p_sites_norm"].to_numpy(dtype=float)
+    widths = (orfs["end"] - orfs["start"] + 1).to_numpy(dtype=float)
+    orfs["orfs_pM"] = orfs_pm(ps, widths)
+    return orfs
 
 
 def _detect_region(

@@ -205,20 +205,38 @@ def select_txs(annotation, region, tracks, uniq_signal: bool = False) -> list[st
     d = np.array([f[3] for f in feats], dtype=float)
     if d.sum() < 4:
         return []
+    return select_parsimony(feats, _annotation_order(annotation))
 
-    # transcripts in order of first appearance across (genomic-sorted) features;
-    # within a feature, order by annotation (GTF) appearance, matching ORFquant's
-    # TxDb-ordered tx_name lists rather than an alphabetical sort.
-    tx_rank = _annotation_order(annotation)
+
+def select_parsimony(
+    feats: list[tuple[int, int, frozenset[str], float]],
+    rank: dict[str, int],
+) -> list[str]:
+    """ORFquant's parsimonious set-cover over features (``orfquant.R`` 1284-1441).
+
+    Shared by :func:`select_txs` (features = transcript exon bins + junctions,
+    entities = transcripts) and :func:`pyorfquant.quantify.select_quantify_orfs`
+    (features = ORF genomic exon bins + junctions, entities = ORFs) -- ORFquant
+    itself notes the ORF selection "uses the same method as the ``select_txs``
+    function". ``feats`` is ``(start, end, members, reads)`` sorted by genomic
+    position; ``rank`` orders entities for the (stable) tie-breaks (GTF order for
+    transcripts, detection order for ORFs). Returns the kept entities in
+    first-appearance order.
+    """
+    # entities in order of first appearance across (genomic-sorted) features;
+    # within a feature, order by ``rank`` (GTF appearance for transcripts,
+    # detection order for ORFs), matching ORFquant's TxDb-ordered name lists.
     txs_order: list[str] = []
     seen: set[str] = set()
     for _, _, members, _ in feats:
-        for tx in sorted(members, key=lambda t: tx_rank.get(t, 1 << 30)):
+        for tx in sorted(members, key=lambda t: rank.get(t, 1 << 30)):
             if tx not in seen:
                 seen.add(tx)
                 txs_order.append(tx)
     if len(txs_order) < 2:
         return txs_order
+
+    d = np.array([f[3] for f in feats], dtype=float)
 
     # feature membership sets per transcript (by feature index)
     def feats_of(tx: str) -> set[int]:
